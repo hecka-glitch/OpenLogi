@@ -45,7 +45,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontIndirectW, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FillRect, GdiFlush, GetStockObject,
-    HBRUSH, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
+    HBITMAP, HBRUSH, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -439,8 +439,9 @@ unsafe fn tray_icon() -> TrayIcon {
     if icon.is_null() {
         warn!("tray icon PNG rejected — falling back to the stock icon");
         // SAFETY: loading a stock system icon. It is shared: never destroyed.
+        let handle = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
         TrayIcon {
-            handle: unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) },
+            handle,
             owned: false,
         }
     } else {
@@ -548,23 +549,8 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         }
         GdiFlush();
 
-        let fg: u32 = if reading.low && !reading.charging {
-            if light { 0x00C4_1E1E } else { 0x00FF_5555 }
-        } else if light {
-            0x0000_0000
-        } else {
-            0x00FF_FFFF
-        };
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-        for px in pixels.iter_mut() {
-            let [b, g, r, _] = px.to_le_bytes();
-            let coverage = u32::from(r.max(g).max(b));
-            *px = if coverage == 0 {
-                0
-            } else {
-                (coverage << 24) | fg
-            };
-        }
+        tint_coverage(pixels, glyph_color(reading, light));
 
         if !old_font.is_null() {
             SelectObject(dc, old_font);
@@ -575,10 +561,56 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         SelectObject(dc, old_bitmap);
         DeleteDC(dc);
 
-        // The 32-bit alpha carries the shape; the mask just has to exist.
-        let stride = ((size + 15) / 16 * 2) as usize;
-        let mask_bits = vec![0u8; stride * size as usize];
+        let icon = icon_from_bitmap(color, size);
+        DeleteObject(color);
+        icon
+    }
+}
+
+/// The digits' colour as `0x00RRGGBB`: red while the battery needs attention
+/// and is not charging, otherwise black on a light taskbar, white on a dark.
+const fn glyph_color(reading: Reading, light: bool) -> u32 {
+    match (reading.low && !reading.charging, light) {
+        (true, true) => 0x00C4_1E1E,
+        (true, false) => 0x00FF_5555,
+        (false, true) => 0x0000_0000,
+        (false, false) => 0x00FF_FFFF,
+    }
+}
+
+/// Turn white-on-black text coverage into `fg` with that coverage as alpha
+/// (straight, not premultiplied, as icon bitmaps are).
+fn tint_coverage(pixels: &mut [u32], fg: u32) {
+    for px in pixels {
+        let [b, g, r, _] = px.to_le_bytes();
+        let coverage = u32::from(r.max(g).max(b));
+        *px = if coverage == 0 {
+            0
+        } else {
+            (coverage << 24) | fg
+        };
+    }
+}
+
+/// An icon from a 32-bit alpha bitmap of `size` square. The alpha carries
+/// the shape; the monochrome mask only has to exist. Null on failure. The
+/// caller keeps (and frees) `color`: `CreateIconIndirect` copies it.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "size is a clamped positive icon size"
+)]
+unsafe fn icon_from_bitmap(color: HBITMAP, size: i32) -> HICON {
+    // Monochrome rows are padded to 16-bit words.
+    let stride = ((size + 15) / 16 * 2) as usize;
+    let mask_bits = vec![0u8; stride * size as usize];
+    // SAFETY: `mask_bits` covers the whole `size`×`size` 1-bpp bitmap and
+    // outlives the call, which copies it; the mask is freed below after
+    // `CreateIconIndirect` has copied it too.
+    unsafe {
         let mask = CreateBitmap(size, size, 1, 1, mask_bits.as_ptr().cast());
+        if mask.is_null() {
+            return std::ptr::null_mut();
+        }
         let icon_info = ICONINFO {
             fIcon: 1,
             xHotspot: 0,
@@ -586,16 +618,8 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
             hbmMask: mask,
             hbmColor: color,
         };
-        let icon = if mask.is_null() {
-            std::ptr::null_mut()
-        } else {
-            CreateIconIndirect(&raw const icon_info)
-        };
-        // CreateIconIndirect copies both bitmaps.
-        if !mask.is_null() {
-            DeleteObject(mask);
-        }
-        DeleteObject(color);
+        let icon = CreateIconIndirect(&raw const icon_info);
+        DeleteObject(mask);
         icon
     }
 }
@@ -953,12 +977,12 @@ mod tests {
         }
     }
 
-    fn battery(percentage: Option<u8>, status: BatteryStatus) -> Option<BatteryInfo> {
-        Some(BatteryInfo {
+    fn battery(percentage: Option<u8>, status: BatteryStatus) -> BatteryInfo {
+        BatteryInfo {
             percentage,
             level: BatteryLevel::Good,
             status,
-        })
+        }
     }
 
     fn snapshot(paired: Vec<PairedDevice>) -> AgentSnapshot {
@@ -997,11 +1021,27 @@ mod tests {
     #[test]
     fn the_icon_shows_the_lowest_online_percentage() {
         let summary = summarize(&snapshot(vec![
-            device("Mouse", true, battery(Some(62), BatteryStatus::Discharging)),
-            device("Keys", true, battery(Some(35), BatteryStatus::Charging)),
+            device(
+                "Mouse",
+                true,
+                Some(battery(Some(62), BatteryStatus::Discharging)),
+            ),
+            device(
+                "Keys",
+                true,
+                Some(battery(Some(35), BatteryStatus::Charging)),
+            ),
             // Offline and level-only readings are left out.
-            device("Old", false, battery(Some(5), BatteryStatus::Discharging)),
-            device("Coarse", true, battery(None, BatteryStatus::Discharging)),
+            device(
+                "Old",
+                false,
+                Some(battery(Some(5), BatteryStatus::Discharging)),
+            ),
+            device(
+                "Coarse",
+                true,
+                Some(battery(None, BatteryStatus::Discharging)),
+            ),
         ]));
         assert_eq!(
             summary.lowest,
