@@ -32,5 +32,6 @@ jobs:
         run: >
           cargo clippy --all-targets
           -p openlogi-core -p openlogi-ui -p openlogi-agent -p openlogi-desktop
+          -- -D warnings
       - name: Tests (changed crates, desktop excluded as upstream does)
         run: cargo test -p openlogi-core -p openlogi-ui -p openlogi-agent
