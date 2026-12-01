@@ -2,8 +2,13 @@
 #
 # Upstream's `build.yml` runs on Namespace (`nscloud-*`) runners this fork
 # cannot use. This workflow builds the same unsigned portable zip as its
-# `windows` job, on `windows-latest`, and attaches it to the run as an
-# artifact. Start it from the Actions tab ("Run workflow").
+# `windows` job and the same MSI installer as its `windows-msi` job, on
+# `windows-latest`, and attaches both to the run as artifacts. Start it from
+# the Actions tab ("Run workflow").
+#
+# The MSI carries the workspace version (upstream's unstamped builds use
+# 0.0.0) and upstream's per-architecture UpgradeCode, so it replaces an
+# installed OpenLogi of the same or an older version.
 name: Fork Windows build
 
 on:
@@ -21,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    name: Portable zip (${{ inputs.arch }})
+    name: Portable zip + MSI (${{ inputs.arch }})
     runs-on: windows-latest
     timeout-minutes: 90
     permissions:
@@ -29,6 +34,7 @@ jobs:
     env:
       RUSTFLAGS: -C target-feature=+crt-static
       TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+      MSI_PLATFORM: ${{ inputs.arch == 'arm64' && 'arm64' || 'x64' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -69,5 +75,46 @@ jobs:
         with:
           name: OpenLogi-fork-windows-${{ inputs.arch }}
           path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install the WiX toolset
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP wix
+          dotnet tool install wix --version 6.0.2 --tool-path $tools
+          Add-Content $env:GITHUB_PATH $tools
+          $env:PATH = "$tools;$env:PATH"
+          wix extension add --global WixToolset.UI.wixext/6.0.2
+          wix extension add --global WixToolset.Util.wixext/6.0.2
+
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --format-version 1 --no-deps | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object name -eq 'openlogi-desktop').version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Error "unexpected workspace version '$version' for an MSI"
+            exit 1
+          }
+          $stage = (Resolve-Path stage).Path
+          New-Item -ItemType Directory -Force -Path out, dist-msi | Out-Null
+          wix build packaging\windows\OpenLogi.wxs `
+            -ext WixToolset.UI.wixext `
+            -ext WixToolset.Util.wixext `
+            -arch $env:MSI_PLATFORM `
+            -d Version=$version `
+            -d ExeFile="$stage\OpenLogi.exe" `
+            -d AgentExeFile="$stage\openlogi-agent.exe" `
+            -d OverlayExeFile="$stage\openlogi-overlay.exe" `
+            -d CliExeFile="$stage\bin\openlogi.exe" `
+            -o out\OpenLogi.msi
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          Copy-Item out\OpenLogi.msi "dist-msi\OpenLogi-fork-$sha-windows-${{ inputs.arch }}.msi" -ErrorAction Stop
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-fork-windows-msi-${{ inputs.arch }}
+          path: dist-msi/*.msi
           if-no-files-found: error
           retention-days: 30
