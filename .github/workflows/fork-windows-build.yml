@@ -1,0 +1,73 @@
+# Fork-only Windows build on GitHub-hosted runners.
+#
+# Upstream's `build.yml` runs on Namespace (`nscloud-*`) runners this fork
+# cannot use. This workflow builds the same unsigned portable zip as its
+# `windows` job, on `windows-latest`, and attaches it to the run as an
+# artifact. Start it from the Actions tab ("Run workflow").
+name: Fork Windows build
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: CPU architecture
+        type: choice
+        options: [x86_64, arm64]
+        default: x86_64
+
+concurrency:
+  group: fork-windows-build-${{ github.ref }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Portable zip (${{ inputs.arch }})
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: fork-windows-build
+          key: ${{ inputs.arch }}
+
+      - name: Build OpenLogi executables
+        shell: bash
+        run: >
+          cargo build --release --target "$TARGET"
+          -p openlogi-desktop -p openlogi-overlay -p openlogi-agent -p openlogi
+
+      - name: Collect portable zip
+        shell: pwsh
+        run: |
+          $release = "target\$env:TARGET\release"
+          New-Item -ItemType Directory -Force -Path dist, stage, stage\bin | Out-Null
+          Copy-Item "$release\openlogi-desktop.exe" stage\OpenLogi.exe
+          Copy-Item "$release\openlogi-overlay.exe" stage\openlogi-overlay.exe
+          Copy-Item "$release\openlogi-agent.exe" stage\openlogi-agent.exe
+          Copy-Item "$release\openlogi.exe" stage\bin\openlogi.exe
+          $staged = (Get-ChildItem stage -Recurse -File).Count
+          if ($staged -ne 4) {
+            Write-Error "expected 4 staged files, found $staged — a name collision dropped one"
+            exit 1
+          }
+          Copy-Item packaging\windows\openlogi-installation.json stage\openlogi-installation.json
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          Compress-Archive -Path stage\* -DestinationPath "dist\OpenLogi-fork-$sha-windows-${{ inputs.arch }}.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OpenLogi-fork-windows-${{ inputs.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
