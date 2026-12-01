@@ -364,8 +364,11 @@ const DRACULA_THEME_JSON: &str = include_str!("../../themes/dracula.json");
 // Defines `static UPSTREAM_THEME_JSON: &[&str]` from build-time-embedded copies.
 include!(concat!(env!("OUT_DIR"), "/builtin_themes.rs"));
 
-/// The default brand theme names — slots [`apply_from_settings`] falls back to.
+/// The OpenLogi brand theme names. No longer the fallback ([`DRACULA`] is),
+/// so only the debug-only component gallery and tests name them.
+#[cfg(any(debug_assertions, test))]
 pub const OPENLOGI_LIGHT: &str = "OpenLogi Light";
+#[cfg(any(debug_assertions, test))]
 pub const OPENLOGI_DARK: &str = "OpenLogi Dark";
 /// The bundled Dracula theme. With no theme picked on the Appearance page,
 /// it fills both the light and the dark slot, so the app is Dracula in
