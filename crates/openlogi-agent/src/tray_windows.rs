@@ -21,8 +21,9 @@
 //! time.
 //!
 //! With the `tray_battery_percent` setting on, the glyph is replaced by the
-//! lowest battery percentage among the online devices, drawn with GDI into a
-//! small alpha icon, and the tooltip lists every device's reading. It is
+//! lowest battery percentage among the online devices, with a smaller "G"
+//! underneath, drawn with GDI into a small alpha icon in Dracula colours, and
+//! the tooltip lists every device's reading. It is
 //! event-driven: [`watch_battery`] recomputes on each agent observation and
 //! posts the tray thread a redraw only when the summary actually changed, so
 //! nothing polls and an idle agent draws nothing.
@@ -40,12 +41,12 @@ use openlogi_ipc::{AgentSnapshot, Observation};
 use tokio::sync::watch;
 
 use tracing::{debug, info, warn};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC,
-    CreateDIBSection, CreateFontIndirectW, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FillRect, GdiFlush, GetStockObject,
-    HBITMAP, HBRUSH, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WHITE_BRUSH,
+    CreateDIBSection, CreateFontIndirectW, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_BOLD,
+    GdiFlush, HBITMAP, HBRUSH, HDC, LOGFONTW, SelectObject, SetBkMode, SetTextAlign, SetTextColor,
+    TA_BASELINE, TA_CENTER, TRANSPARENT, TextOutW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -452,27 +453,20 @@ unsafe fn tray_icon() -> TrayIcon {
     }
 }
 
-/// Draw `reading` as a tray icon: the percentage in bold digits, white on a
-/// dark taskbar and black on a light one (red while the battery needs
-/// attention and is not charging), with a bar along the bottom while
-/// charging. Null when GDI refused any step.
+/// Draw `reading` as a tray icon: the percentage in bold digits with a
+/// smaller "G" underneath, in Dracula purple (a deeper purple on a light
+/// taskbar, red while the battery needs attention and is not charging). The
+/// "G" turns Dracula green while charging. Null when GDI refused any step.
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
     reason = "icon sizes are tens of pixels; GDI takes them as i32/u32"
 )]
 unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
     // SAFETY: a system metric query.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
+    let layout = IconLayout::for_size(size, reading.percent.min(100) >= 100);
     let text = reading.percent.min(100).to_string();
-    let digits = text.len() as i32;
-    // Two digits fill the square; "100" needs a smaller face to fit.
-    let font_height = if digits >= 3 {
-        size * 9 / 16
-    } else {
-        size * 3 / 4
-    };
 
     // SAFETY: every GDI object below is created, selected, read and freed
     // within this block; the DIB's bits pointer is only dereferenced inside
@@ -507,8 +501,90 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         }
         let old_bitmap = SelectObject(dc, color);
 
+        // Coverage channels on black: the digits in pure red, the "G" in
+        // pure green, so one pass can tell them apart and tint each.
+        SetBkMode(dc, TRANSPARENT as _);
+        SetTextAlign(dc, TA_CENTER | TA_BASELINE);
+        draw_text(
+            dc,
+            &text,
+            layout.digits_em,
+            size / 2,
+            layout.digits_baseline,
+            COVERAGE_DIGITS,
+        );
+        draw_text(
+            dc,
+            "G",
+            layout.letter_em,
+            size / 2,
+            layout.letter_baseline,
+            COVERAGE_LETTER,
+        );
+        GdiFlush();
+
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
+        let (digits_fg, letter_fg) = glyph_colors(reading, light);
+        tint_coverage(pixels, digits_fg, letter_fg);
+
+        SelectObject(dc, old_bitmap);
+        DeleteDC(dc);
+
+        let icon = icon_from_bitmap(color, size);
+        DeleteObject(color);
+        icon
+    }
+}
+
+/// `COLORREF`s (`0x00BBGGRR`) the two text runs are drawn in: each lands in
+/// its own channel of the 32-bit DIB.
+const COVERAGE_DIGITS: u32 = 0x0000_00FF;
+const COVERAGE_LETTER: u32 = 0x0000_FF00;
+
+/// Where the digits and the "G" sit in a `size`-pixel icon: the digits'
+/// em height and baseline in the top part, the "G" at the bottom edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconLayout {
+    digits_em: i32,
+    digits_baseline: i32,
+    letter_em: i32,
+    letter_baseline: i32,
+}
+
+impl IconLayout {
+    /// The proportions of the approved preview: digits at 60% of the icon
+    /// (46% for "100", which is wider) with their baseline at 52%, and the
+    /// "G" at 46% (at least 7 px) sitting on the bottom row.
+    const fn for_size(size: i32, three_digits: bool) -> Self {
+        let digits_em = if three_digits {
+            (size * 46 + 50) / 100
+        } else {
+            (size * 60 + 50) / 100
+        };
+        let letter_em = (size * 46 + 50) / 100;
+        Self {
+            digits_em,
+            digits_baseline: (size * 52 + 50) / 100,
+            letter_em: if letter_em < 7 { 7 } else { letter_em },
+            letter_baseline: size - 1,
+        }
+    }
+}
+
+/// Draw `text` in bold Segoe UI of `em` pixels, centred on `x` with its
+/// baseline on `y` (the caller set `TA_CENTER | TA_BASELINE`), in `colorref`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "the text is at most three characters"
+)]
+unsafe fn draw_text(dc: HDC, text: &str, em: i32, x: i32, y: i32, colorref: u32) {
+    // SAFETY: the font is created, selected for the one call, then restored
+    // and freed; `dc` is the caller's live memory DC; `text_w` outlives
+    // the call.
+    unsafe {
         let mut font: LOGFONTW = std::mem::zeroed();
-        font.lfHeight = -font_height;
+        font.lfHeight = -em;
         font.lfWeight = FW_BOLD as _;
         font.lfQuality = ANTIALIASED_QUALITY as _;
         let face = wide("Segoe UI");
@@ -519,71 +595,50 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         } else {
             SelectObject(dc, hfont)
         };
-
-        // White coverage on black: the pixels' brightness becomes the alpha.
-        SetBkMode(dc, TRANSPARENT as _);
-        SetTextColor(dc, 0x00FF_FFFF);
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: size,
-            bottom: size,
-        };
+        SetTextColor(dc, colorref);
         let text_w: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(
-            dc,
-            text_w.as_ptr(),
-            text_w.len() as i32,
-            &raw mut rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-        if reading.charging {
-            let bar = (size / 12).max(1);
-            let bar_rect = RECT {
-                left: size / 8,
-                top: size - bar,
-                right: size - size / 8,
-                bottom: size,
-            };
-            FillRect(dc, &raw const bar_rect, GetStockObject(WHITE_BRUSH));
-        }
-        GdiFlush();
-
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-        tint_coverage(pixels, glyph_color(reading, light));
-
+        TextOutW(dc, x, y, text_w.as_ptr(), text_w.len() as i32);
         if !old_font.is_null() {
             SelectObject(dc, old_font);
         }
         if !hfont.is_null() {
             DeleteObject(hfont);
         }
-        SelectObject(dc, old_bitmap);
-        DeleteDC(dc);
-
-        let icon = icon_from_bitmap(color, size);
-        DeleteObject(color);
-        icon
     }
 }
 
-/// The digits' colour as `0x00RRGGBB`: red while the battery needs attention
-/// and is not charging, otherwise black on a light taskbar, white on a dark.
-const fn glyph_color(reading: Reading, light: bool) -> u32 {
-    match (reading.low && !reading.charging, light) {
+/// The digits' and the "G"'s colours as `0x00RRGGBB`. Purple is Dracula's
+/// `#bd93f9` on a dark taskbar and a deeper `#7a4fd6` on a light one, where
+/// the original reads at about 2:1. Low and discharging turns both red; while
+/// charging the "G" is Dracula green (deepened on a light taskbar).
+const fn glyph_colors(reading: Reading, light: bool) -> (u32, u32) {
+    let digits = match (reading.low && !reading.charging, light) {
         (true, true) => 0x00C4_1E1E,
         (true, false) => 0x00FF_5555,
-        (false, true) => 0x0000_0000,
-        (false, false) => 0x00FF_FFFF,
-    }
+        (false, true) => 0x007A_4FD6,
+        (false, false) => 0x00BD_93F9,
+    };
+    let letter = match (reading.charging, light) {
+        (true, true) => 0x0018_9C4A,
+        (true, false) => 0x0050_FA7B,
+        (false, _) => digits,
+    };
+    (digits, letter)
 }
 
-/// Turn white-on-black text coverage into `fg` with that coverage as alpha
-/// (straight, not premultiplied, as icon bitmaps are).
-fn tint_coverage(pixels: &mut [u32], fg: u32) {
+/// Turn the two coverage channels (red: digits, green: the "G") into
+/// straight-alpha pixels — icon bitmaps are not premultiplied — in
+/// `digits_fg` and `letter_fg` (`0x00RRGGBB`). Where the runs' antialiased
+/// edges meet, the stronger coverage picks the colour.
+fn tint_coverage(pixels: &mut [u32], digits_fg: u32, letter_fg: u32) {
     for px in pixels {
-        let [b, g, r, _] = px.to_le_bytes();
-        let coverage = u32::from(r.max(g).max(b));
+        let [_, letter, digits, _] = px.to_le_bytes();
+        let coverage = u32::from(digits.max(letter));
+        let fg = if digits >= letter {
+            digits_fg
+        } else {
+            letter_fg
+        };
         *px = if coverage == 0 {
             0
         } else {
@@ -960,7 +1015,84 @@ mod tests {
         VirtualKeyboardStatus,
     };
 
-    use super::{NotifyArea, Readd, Reading, is_gui_process_name, summarize};
+    use super::{
+        IconLayout, NotifyArea, Readd, Reading, glyph_colors, is_gui_process_name, summarize,
+        tint_coverage,
+    };
+
+    fn reading(low: bool, charging: bool) -> Reading {
+        Reading {
+            percent: 50,
+            charging,
+            low,
+        }
+    }
+
+    #[test]
+    fn the_g_sits_below_the_digits_at_every_tray_size() {
+        for size in [16, 20, 24, 32, 48, 64] {
+            for three_digits in [false, true] {
+                let layout = IconLayout::for_size(size, three_digits);
+                // The "G"'s top (about its cap height, ~0.7 em) clears the
+                // digits' baseline, and it stays inside the icon.
+                let letter_top = layout.letter_baseline - layout.letter_em * 7 / 10;
+                assert!(
+                    letter_top >= layout.digits_baseline,
+                    "size {size}: G top {letter_top} above digits baseline {}",
+                    layout.digits_baseline
+                );
+                assert!(layout.letter_baseline < size);
+                assert!(layout.digits_em > layout.letter_em || three_digits);
+            }
+        }
+    }
+
+    #[test]
+    fn colours_follow_the_dracula_palette_and_battery_state() {
+        // Dark taskbar: Dracula purple, red when low, green G when charging.
+        assert_eq!(
+            glyph_colors(reading(false, false), false),
+            (0xBD_93F9, 0xBD_93F9)
+        );
+        assert_eq!(
+            glyph_colors(reading(true, false), false),
+            (0xFF_5555, 0xFF_5555)
+        );
+        assert_eq!(
+            glyph_colors(reading(true, true), false),
+            (0xBD_93F9, 0x50_FA7B)
+        );
+        // Light taskbar: the deeper variants.
+        assert_eq!(
+            glyph_colors(reading(false, false), true),
+            (0x7A_4FD6, 0x7A_4FD6)
+        );
+        assert_eq!(
+            glyph_colors(reading(false, true), true),
+            (0x7A_4FD6, 0x18_9C4A)
+        );
+    }
+
+    #[test]
+    fn each_coverage_channel_takes_its_own_colour() {
+        // BGRA little-endian: red channel = digits, green channel = "G".
+        let mut pixels = [
+            u32::from_le_bytes([0, 0, 0, 0]),
+            u32::from_le_bytes([0, 0, 200, 0]),
+            u32::from_le_bytes([0, 120, 0, 0]),
+            u32::from_le_bytes([0, 90, 30, 0]),
+        ];
+        tint_coverage(&mut pixels, 0x00BD_93F9, 0x0050_FA7B);
+        assert_eq!(
+            pixels,
+            [
+                0,
+                (200 << 24) | 0xBD_93F9,
+                (120 << 24) | 0x50_FA7B,
+                (90 << 24) | 0x50_FA7B
+            ]
+        );
+    }
 
     fn device(name: &str, online: bool, battery: Option<BatteryInfo>) -> PairedDevice {
         PairedDevice {
