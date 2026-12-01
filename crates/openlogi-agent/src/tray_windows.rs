@@ -503,7 +503,7 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
 
         // Coverage channels on black: the digits in pure red, the "G" in
         // pure green, so one pass can tell them apart and tint each.
-        SetBkMode(dc, TRANSPARENT as _);
+        SetBkMode(dc, TRANSPARENT.cast_signed());
         SetTextAlign(dc, TA_CENTER | TA_BASELINE);
         draw_text(
             dc,
