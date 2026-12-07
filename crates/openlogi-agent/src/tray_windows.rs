@@ -21,9 +21,9 @@
 //! time.
 //!
 //! With the `tray_battery_percent` setting on, the glyph is replaced by the
-//! lowest battery percentage among the online devices, with a smaller "G"
-//! underneath, drawn with GDI into a small alpha icon in Dracula colours, and
-//! the tooltip lists every device's reading. It is
+//! lowest battery percentage among the online devices, cut out of a filled
+//! circle in Dracula colours (GDI text, analytic antialiased disc), and the
+//! tooltip lists every device's reading. It is
 //! event-driven: [`watch_battery`] recomputes on each agent observation and
 //! posts the tray thread a redraw only when the summary actually changed, so
 //! nothing polls and an idle agent draws nothing.
@@ -453,10 +453,11 @@ unsafe fn tray_icon() -> TrayIcon {
     }
 }
 
-/// Draw `reading` as a tray icon: the percentage in bold digits with a
-/// smaller "G" underneath, in Dracula purple (a deeper purple on a light
-/// taskbar, red while the battery needs attention and is not charging). The
-/// "G" turns Dracula green while charging. Null when GDI refused any step.
+/// Draw `reading` as a tray icon: a filled circle with the percentage cut
+/// out of it in bold digits, so the taskbar shows through them. The circle
+/// is Dracula purple (a deeper purple on a light taskbar), green while
+/// charging, and red while the battery needs attention. Null when GDI refused
+/// any step.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -465,7 +466,7 @@ unsafe fn tray_icon() -> TrayIcon {
 unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
     // SAFETY: a system metric query.
     let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64);
-    let layout = IconLayout::for_size(size, reading.percent.min(100) >= 100);
+    let layout = BadgeLayout::for_size(size, reading.percent.min(100) >= 100);
     let text = reading.percent.min(100).to_string();
 
     // SAFETY: every GDI object below is created, selected, read and freed
@@ -501,8 +502,8 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         }
         let old_bitmap = SelectObject(dc, color);
 
-        // Coverage channels on black: the digits in pure red, the "G" in
-        // pure green, so one pass can tell them apart and tint each.
+        // The digits' coverage lands in the red channel (white-on-black
+        // antialiasing, so any channel would do); the disc is computed.
         SetBkMode(dc, TRANSPARENT.cast_signed());
         SetTextAlign(dc, TA_CENTER | TA_BASELINE);
         draw_text(
@@ -511,21 +512,12 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
             layout.digits_em,
             size / 2,
             layout.digits_baseline,
-            COVERAGE_DIGITS,
-        );
-        draw_text(
-            dc,
-            "G",
-            layout.letter_em,
-            size / 2,
-            layout.letter_baseline,
-            COVERAGE_LETTER,
+            0x00FF_FFFF,
         );
         GdiFlush();
 
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-        let (digits_fg, letter_fg) = glyph_colors(reading, light);
-        tint_coverage(pixels, digits_fg, letter_fg);
+        cut_digits_from_disc(pixels, size, badge_color(reading, light));
 
         SelectObject(dc, old_bitmap);
         DeleteDC(dc);
@@ -536,37 +528,27 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
     }
 }
 
-/// `COLORREF`s (`0x00BBGGRR`) the two text runs are drawn in: each lands in
-/// its own channel of the 32-bit DIB.
-const COVERAGE_DIGITS: u32 = 0x0000_00FF;
-const COVERAGE_LETTER: u32 = 0x0000_FF00;
-
-/// Where the digits and the "G" sit in a `size`-pixel icon: the digits'
-/// em height and baseline in the top part, the "G" at the bottom edge.
+/// How big the digits are in a `size`-pixel badge and where their baseline
+/// sits so they read centred in the circle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IconLayout {
+struct BadgeLayout {
     digits_em: i32,
     digits_baseline: i32,
-    letter_em: i32,
-    letter_baseline: i32,
 }
 
-impl IconLayout {
-    /// The proportions of the approved preview: digits at 60% of the icon
-    /// (46% for "100", which is wider) with their baseline at 52%, and the
-    /// "G" at 46% (at least 7 px) sitting on the bottom row.
+impl BadgeLayout {
+    /// The proportions of the approved preview: digits at 72% of the icon
+    /// (50% for "100", which is wider), centred on their height, which for
+    /// Segoe UI's lining figures is about 0.7 em.
     const fn for_size(size: i32, three_digits: bool) -> Self {
         let digits_em = if three_digits {
-            (size * 46 + 50) / 100
+            (size * 50 + 50) / 100
         } else {
-            (size * 60 + 50) / 100
+            (size * 72 + 50) / 100
         };
-        let letter_em = (size * 46 + 50) / 100;
         Self {
             digits_em,
-            digits_baseline: (size * 52 + 50) / 100,
-            letter_em: if letter_em < 7 { 7 } else { letter_em },
-            letter_baseline: size - 1,
+            digits_baseline: size / 2 + (digits_em * 35 + 50) / 100,
         }
     }
 }
@@ -607,43 +589,64 @@ unsafe fn draw_text(dc: HDC, text: &str, em: i32, x: i32, y: i32, colorref: u32)
     }
 }
 
-/// The digits' and the "G"'s colours as `0x00RRGGBB`. Purple is Dracula's
-/// `#bd93f9` on a dark taskbar and a deeper `#7a4fd6` on a light one, where
-/// the original reads at about 2:1. Low and discharging turns both red; while
-/// charging the "G" is Dracula green (deepened on a light taskbar).
-const fn glyph_colors(reading: Reading, light: bool) -> (u32, u32) {
-    let digits = match (reading.low && !reading.charging, light) {
-        (true, true) => 0x00C4_1E1E,
-        (true, false) => 0x00FF_5555,
-        (false, true) => 0x007A_4FD6,
-        (false, false) => 0x00BD_93F9,
-    };
-    let letter = match (reading.charging, light) {
-        (true, true) => 0x0018_9C4A,
-        (true, false) => 0x0050_FA7B,
-        (false, _) => digits,
-    };
-    (digits, letter)
+/// The circle's colour as `0x00RRGGBB`: Dracula green while charging, red
+/// while low and discharging, otherwise Dracula purple. On a light taskbar
+/// each is deepened, since `#bd93f9` there reads at about 2:1.
+const fn badge_color(reading: Reading, light: bool) -> u32 {
+    match (reading.charging, reading.low, light) {
+        (true, _, true) => 0x0018_9C4A,
+        (true, _, false) => 0x0050_FA7B,
+        (false, true, true) => 0x00C4_1E1E,
+        (false, true, false) => 0x00FF_5555,
+        (false, false, true) => 0x007A_4FD6,
+        (false, false, false) => 0x00BD_93F9,
+    }
 }
 
-/// Turn the two coverage channels (red: digits, green: the "G") into
-/// straight-alpha pixels — icon bitmaps are not premultiplied — in
-/// `digits_fg` and `letter_fg` (`0x00RRGGBB`). Where the runs' antialiased
-/// edges meet, the stronger coverage picks the colour.
-fn tint_coverage(pixels: &mut [u32], digits_fg: u32, letter_fg: u32) {
-    for px in pixels {
-        let [_, letter, digits, _] = px.to_le_bytes();
-        let coverage = u32::from(digits.max(letter));
-        let fg = if digits >= letter {
-            digits_fg
-        } else {
-            letter_fg
-        };
-        *px = if coverage == 0 {
-            0
-        } else {
-            (coverage << 24) | fg
-        };
+/// Supersampling grid per pixel edge for the disc's antialiasing (4×4).
+const DISC_SAMPLES: i32 = 4;
+
+/// How much of pixel (`x`, `y`) the icon's inscribed circle covers, 0–255,
+/// from a 4×4 grid of sample points.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "a count of at most DISC_SAMPLES² samples"
+)]
+const fn disc_coverage(size: i32, x: i32, y: i32) -> u32 {
+    // In units of 1/(2·DISC_SAMPLES) px, so sample centres are integers.
+    let unit = 2 * DISC_SAMPLES;
+    let centre = size * unit / 2;
+    let radius = size * unit / 2;
+    let mut inside = 0;
+    let mut sy = 0;
+    while sy < DISC_SAMPLES {
+        let mut sx = 0;
+        while sx < DISC_SAMPLES {
+            let dx = x * unit + 2 * sx + 1 - centre;
+            let dy = y * unit + 2 * sy + 1 - centre;
+            if dx * dx + dy * dy <= radius * radius {
+                inside += 1;
+            }
+            sx += 1;
+        }
+        sy += 1;
+    }
+    (inside * 255 / (DISC_SAMPLES * DISC_SAMPLES)) as u32
+}
+
+/// Turn the white-on-black digit coverage in `pixels` (a `size`-square
+/// top-down DIB) into the badge: `fg` (`0x00RRGGBB`) wherever the circle
+/// covers, minus the digits, as straight alpha — icon bitmaps are not
+/// premultiplied.
+fn cut_digits_from_disc(pixels: &mut [u32], size: i32, fg: u32) {
+    let width = usize::try_from(size).unwrap_or(1);
+    for (y, row) in (0..).zip(pixels.chunks_mut(width)) {
+        for (x, px) in (0..).zip(row) {
+            let [b, g, r, _] = px.to_le_bytes();
+            let digits = u32::from(r.max(g).max(b));
+            let alpha = disc_coverage(size, x, y) * (255 - digits) / 255;
+            *px = if alpha == 0 { 0 } else { (alpha << 24) | fg };
+        }
     }
 }
 
@@ -1016,8 +1019,8 @@ mod tests {
     };
 
     use super::{
-        IconLayout, NotifyArea, Readd, Reading, glyph_colors, is_gui_process_name, summarize,
-        tint_coverage,
+        BadgeLayout, NotifyArea, Readd, Reading, badge_color, cut_digits_from_disc, disc_coverage,
+        is_gui_process_name, summarize,
     };
 
     fn reading(low: bool, charging: bool) -> Reading {
@@ -1029,69 +1032,52 @@ mod tests {
     }
 
     #[test]
-    fn the_g_sits_below_the_digits_at_every_tray_size() {
+    fn the_digits_sit_inside_the_circle_at_every_tray_size() {
         for size in [16, 20, 24, 32, 48, 64] {
             for three_digits in [false, true] {
-                let layout = IconLayout::for_size(size, three_digits);
-                // The "G"'s top (about its cap height, ~0.7 em) clears the
-                // digits' baseline, and it stays inside the icon.
-                let letter_top = layout.letter_baseline - layout.letter_em * 7 / 10;
-                assert!(
-                    letter_top >= layout.digits_baseline,
-                    "size {size}: G top {letter_top} above digits baseline {}",
-                    layout.digits_baseline
-                );
-                assert!(layout.letter_baseline < size);
-                assert!(layout.digits_em > layout.letter_em || three_digits);
+                let layout = BadgeLayout::for_size(size, three_digits);
+                // Lining figures are ~0.7 em tall: their top and baseline
+                // both stay inside the icon, roughly centred.
+                let top = layout.digits_baseline - layout.digits_em * 7 / 10;
+                assert!(top >= 1, "size {size}: digits top {top}");
+                assert!(layout.digits_baseline < size, "size {size}");
+                let slack = (top - (size - layout.digits_baseline)).abs();
+                assert!(slack <= 1, "size {size}: off-centre by {slack}");
             }
         }
     }
 
     #[test]
-    fn colours_follow_the_dracula_palette_and_battery_state() {
-        // Dark taskbar: Dracula purple, red when low, green G when charging.
-        assert_eq!(
-            glyph_colors(reading(false, false), false),
-            (0xBD_93F9, 0xBD_93F9)
-        );
-        assert_eq!(
-            glyph_colors(reading(true, false), false),
-            (0xFF_5555, 0xFF_5555)
-        );
-        assert_eq!(
-            glyph_colors(reading(true, true), false),
-            (0xBD_93F9, 0x50_FA7B)
-        );
-        // Light taskbar: the deeper variants.
-        assert_eq!(
-            glyph_colors(reading(false, false), true),
-            (0x7A_4FD6, 0x7A_4FD6)
-        );
-        assert_eq!(
-            glyph_colors(reading(false, true), true),
-            (0x7A_4FD6, 0x18_9C4A)
-        );
+    fn the_circle_follows_the_dracula_palette_and_battery_state() {
+        assert_eq!(badge_color(reading(false, false), false), 0xBD_93F9);
+        assert_eq!(badge_color(reading(true, false), false), 0xFF_5555);
+        assert_eq!(badge_color(reading(true, true), false), 0x50_FA7B);
+        assert_eq!(badge_color(reading(false, false), true), 0x7A_4FD6);
+        assert_eq!(badge_color(reading(true, false), true), 0xC4_1E1E);
+        assert_eq!(badge_color(reading(false, true), true), 0x18_9C4A);
     }
 
     #[test]
-    fn each_coverage_channel_takes_its_own_colour() {
-        // BGRA little-endian: red channel = digits, green channel = "G".
-        let mut pixels = [
-            u32::from_le_bytes([0, 0, 0, 0]),
-            u32::from_le_bytes([0, 0, 200, 0]),
-            u32::from_le_bytes([0, 120, 0, 0]),
-            u32::from_le_bytes([0, 90, 30, 0]),
-        ];
-        tint_coverage(&mut pixels, 0x00BD_93F9, 0x0050_FA7B);
-        assert_eq!(
-            pixels,
-            [
-                0,
-                (200 << 24) | 0xBD_93F9,
-                (120 << 24) | 0x50_FA7B,
-                (90 << 24) | 0x50_FA7B
-            ]
-        );
+    fn the_disc_fills_the_middle_and_leaves_the_corners_clear() {
+        assert_eq!(disc_coverage(16, 8, 8), 255);
+        assert_eq!(disc_coverage(16, 0, 0), 0);
+        assert_eq!(disc_coverage(16, 15, 15), 0);
+        let edge = disc_coverage(16, 2, 2);
+        assert!(edge > 0 && edge < 255, "the rim is antialiased: {edge}");
+    }
+
+    #[test]
+    fn digits_are_cut_out_of_the_disc() {
+        // A 16×16 icon, blank except one fully covered digit pixel in the
+        // middle (BGRA little-endian; white text).
+        let mut pixels = vec![0u32; 16 * 16];
+        pixels[8 * 16 + 8] = u32::from_le_bytes([255, 255, 255, 0]);
+        pixels[8 * 16 + 7] = u32::from_le_bytes([102, 102, 102, 0]);
+        cut_digits_from_disc(&mut pixels, 16, 0x00BD_93F9);
+        assert_eq!(pixels[8 * 16 + 8], 0, "a full digit pixel is a hole");
+        assert_eq!(pixels[8 * 16 + 7], (153 << 24) | 0xBD_93F9);
+        assert_eq!(pixels[7 * 16 + 8], (255 << 24) | 0xBD_93F9);
+        assert_eq!(pixels[0], 0, "corners stay transparent");
     }
 
     fn device(name: &str, online: bool, battery: Option<BatteryInfo>) -> PairedDevice {
