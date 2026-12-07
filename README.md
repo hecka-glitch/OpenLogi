@@ -1,3 +1,5 @@
+Fork featuring Dracula theme and battery percentage displayed in system tray.
+
 > [!WARNING]
 > **OpenLogi is under active development** and not yet stable — features and config may still change. Give the repo a **Star** ⭐ and **Watch** 👀 it to get notified when a new release lands.
 
