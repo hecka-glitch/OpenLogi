@@ -21,9 +21,9 @@
 //! time.
 //!
 //! With the `tray_battery_percent` setting on, the glyph is replaced by the
-//! lowest battery percentage among the online devices, in bold digits inside
-//! a ring, both in Dracula colours (GDI text, analytic antialiased ring), and
-//! the tooltip lists every device's reading. It is
+//! lowest battery percentage among the online devices, in large bold digits
+//! in Dracula colours (GDI text into a small alpha icon), and the tooltip
+//! lists every device's reading. It is
 //! event-driven: [`watch_battery`] recomputes on each agent observation and
 //! posts the tray thread a redraw only when the summary actually changed, so
 //! nothing polls and an idle agent draws nothing.
@@ -453,9 +453,9 @@ unsafe fn tray_icon() -> TrayIcon {
     }
 }
 
-/// Draw `reading` as a tray icon: the percentage in bold digits inside a
-/// ring, both Dracula purple (a deeper purple on a light taskbar), green
-/// while charging, and red while the battery needs attention. Null when GDI
+/// Draw `reading` as a tray icon: the percentage in large bold digits,
+/// Dracula purple (a deeper purple on a light taskbar), green while
+/// charging, and red while the battery needs attention. Null when GDI
 /// refused any step.
 #[expect(
     clippy::cast_possible_truncation,
@@ -502,7 +502,6 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         let old_bitmap = SelectObject(dc, color);
 
         // White-on-black digits: their antialiased coverage becomes alpha.
-        // The ring is computed.
         SetBkMode(dc, TRANSPARENT.cast_signed());
         SetTextAlign(dc, TA_CENTER | TA_BASELINE);
         draw_text(
@@ -516,7 +515,7 @@ unsafe fn battery_icon(reading: Reading, light: bool) -> HICON {
         GdiFlush();
 
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-        draw_ring_badge(pixels, size, badge_color(reading, light));
+        tint_digits(pixels, badge_color(reading, light));
 
         SelectObject(dc, old_bitmap);
         DeleteDC(dc);
@@ -536,15 +535,14 @@ struct BadgeLayout {
 }
 
 impl BadgeLayout {
-    /// Digits at 64% of the icon (44% for "100", which is wider), which
-    /// keeps them about 1 px clear of the ring's inner edge at 16 px and more
-    /// above, centred on their height: for Segoe UI's lining figures, about
-    /// 0.7 em.
+    /// Digits at 82% of the icon (56% for "100", which is wider): as large as
+    /// fits the icon's width with Segoe UI Bold's ~0.56 em figures, centred
+    /// on their height, which for its lining figures is about 0.7 em.
     const fn for_size(size: i32, three_digits: bool) -> Self {
         let digits_em = if three_digits {
-            (size * 44 + 50) / 100
+            (size * 56 + 50) / 100
         } else {
-            (size * 64 + 50) / 100
+            (size * 82 + 50) / 100
         };
         Self {
             digits_em,
@@ -589,7 +587,7 @@ unsafe fn draw_text(dc: HDC, text: &str, em: i32, x: i32, y: i32, colorref: u32)
     }
 }
 
-/// The ring's and digits' colour as `0x00RRGGBB`: Dracula green while charging, red
+/// The digits' colour as `0x00RRGGBB`: Dracula green while charging, red
 /// while low and discharging, otherwise Dracula purple. On a light taskbar
 /// each is deepened, since `#bd93f9` there reads at about 2:1.
 const fn badge_color(reading: Reading, light: bool) -> u32 {
@@ -603,64 +601,18 @@ const fn badge_color(reading: Reading, light: bool) -> u32 {
     }
 }
 
-/// Supersampling grid per pixel edge for the ring's antialiasing (4×4).
-const DISC_SAMPLES: i32 = 4;
-
-/// Sub-pixel units the ring is measured in: 1/(2·DISC_SAMPLES) px, so every
-/// sample centre falls on an integer.
-const UNIT: i32 = 2 * DISC_SAMPLES;
-
-/// The ring's stroke width in [`UNIT`]s: 1.5 px at the smallest tray size,
-/// growing with the icon (about 1/11 of it).
-const fn ring_width(size: i32) -> i32 {
-    let scaled = size * UNIT / 11;
-    if scaled < 12 { 12 } else { scaled }
-}
-
-/// How much of pixel (`x`, `y`) a circle centred in the `size`-pixel icon,
-/// of `radius` [`UNIT`]s, covers, 0–255, from a 4×4 grid of sample points.
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "a count of at most DISC_SAMPLES² samples"
-)]
-const fn disc_coverage(size: i32, radius: i32, x: i32, y: i32) -> u32 {
-    let centre = size * UNIT / 2;
-    let mut inside = 0;
-    let mut sy = 0;
-    while sy < DISC_SAMPLES {
-        let mut sx = 0;
-        while sx < DISC_SAMPLES {
-            let dx = x * UNIT + 2 * sx + 1 - centre;
-            let dy = y * UNIT + 2 * sy + 1 - centre;
-            if dx * dx + dy * dy <= radius * radius {
-                inside += 1;
-            }
-            sx += 1;
-        }
-        sy += 1;
-    }
-    (inside * 255 / (DISC_SAMPLES * DISC_SAMPLES)) as u32
-}
-
-/// How much of pixel (`x`, `y`) the ring covers: the icon's inscribed circle
-/// minus the one [`ring_width`] inside it.
-const fn ring_coverage(size: i32, x: i32, y: i32) -> u32 {
-    let outer = size * UNIT / 2;
-    disc_coverage(size, outer, x, y) - disc_coverage(size, outer - ring_width(size), x, y)
-}
-
-/// Turn the white-on-black digit coverage in `pixels` (a `size`-square
-/// top-down DIB) into the badge: `fg` (`0x00RRGGBB`) wherever the ring or
-/// the digits cover, as straight alpha — icon bitmaps are not premultiplied.
-fn draw_ring_badge(pixels: &mut [u32], size: i32, fg: u32) {
-    let width = usize::try_from(size).unwrap_or(1);
-    for (y, row) in (0..).zip(pixels.chunks_mut(width)) {
-        for (x, px) in (0..).zip(row) {
-            let [b, g, r, _] = px.to_le_bytes();
-            let digits = u32::from(r.max(g).max(b));
-            let alpha = ring_coverage(size, x, y).max(digits);
-            *px = if alpha == 0 { 0 } else { (alpha << 24) | fg };
-        }
+/// Turn the white-on-black digit coverage in `pixels` into `fg`
+/// (`0x00RRGGBB`) with that coverage as straight alpha — icon bitmaps are not
+/// premultiplied.
+fn tint_digits(pixels: &mut [u32], fg: u32) {
+    for px in pixels {
+        let [b, g, r, _] = px.to_le_bytes();
+        let coverage = u32::from(r.max(g).max(b));
+        *px = if coverage == 0 {
+            0
+        } else {
+            (coverage << 24) | fg
+        };
     }
 }
 
@@ -1033,8 +985,8 @@ mod tests {
     };
 
     use super::{
-        BadgeLayout, NotifyArea, Readd, Reading, badge_color, draw_ring_badge, is_gui_process_name,
-        ring_coverage, summarize,
+        BadgeLayout, NotifyArea, Readd, Reading, badge_color, is_gui_process_name, summarize,
+        tint_digits,
     };
 
     fn reading(low: bool, charging: bool) -> Reading {
@@ -1046,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn the_digits_sit_inside_the_circle_at_every_tray_size() {
+    fn the_digits_fit_the_icon_at_every_tray_size() {
         for size in [16, 20, 24, 32, 48, 64] {
             for three_digits in [false, true] {
                 let layout = BadgeLayout::for_size(size, three_digits);
@@ -1057,6 +1009,13 @@ mod tests {
                 assert!(layout.digits_baseline < size, "size {size}");
                 let slack = (top - (size - layout.digits_baseline)).abs();
                 assert!(slack <= 1, "size {size}: off-centre by {slack}");
+                // Segoe UI Bold figures advance about 0.56 em: the run fits
+                // the icon's width.
+                let digits = if three_digits { 3 } else { 2 };
+                assert!(
+                    digits * layout.digits_em * 56 / 100 <= size,
+                    "size {size}: {digits} digits too wide"
+                );
             }
         }
     }
@@ -1072,32 +1031,18 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_is_hollow_with_an_antialiased_rim() {
-        // 16 px: a 1.5 px ring on the inscribed circle.
-        assert_eq!(ring_coverage(16, 0, 8), 255, "the rim at the left edge");
-        assert_eq!(ring_coverage(16, 8, 8), 0, "the middle is hollow");
-        assert_eq!(ring_coverage(16, 3, 8), 0, "inside the inner edge");
-        assert_eq!(ring_coverage(16, 0, 0), 0, "corners stay clear");
-        let partial = ring_coverage(16, 1, 8);
-        assert!(
-            partial > 0 && partial < 255,
-            "the inner edge is antialiased: {partial}"
+    fn digit_coverage_becomes_alpha_in_the_badge_colour() {
+        // BGRA little-endian, white text: full, partial and no coverage.
+        let mut pixels = [
+            u32::from_le_bytes([255, 255, 255, 0]),
+            u32::from_le_bytes([102, 102, 102, 0]),
+            0,
+        ];
+        tint_digits(&mut pixels, 0x00BD_93F9);
+        assert_eq!(
+            pixels,
+            [(255 << 24) | 0xBD_93F9, (102 << 24) | 0xBD_93F9, 0]
         );
-    }
-
-    #[test]
-    fn digits_and_ring_share_the_colour() {
-        // A 16×16 icon, blank except digit coverage near the middle (BGRA
-        // little-endian; white text).
-        let mut pixels = vec![0u32; 16 * 16];
-        pixels[8 * 16 + 8] = u32::from_le_bytes([255, 255, 255, 0]);
-        pixels[8 * 16 + 7] = u32::from_le_bytes([102, 102, 102, 0]);
-        draw_ring_badge(&mut pixels, 16, 0x00BD_93F9);
-        assert_eq!(pixels[8 * 16 + 8], (255 << 24) | 0xBD_93F9);
-        assert_eq!(pixels[8 * 16 + 7], (102 << 24) | 0xBD_93F9);
-        assert_eq!(pixels[7 * 16 + 8], 0, "no digit, no ring: clear");
-        assert_eq!(pixels[8 * 16], (255 << 24) | 0xBD_93F9, "the ring");
-        assert_eq!(pixels[0], 0, "corners stay transparent");
     }
 
     fn device(name: &str, online: bool, battery: Option<BatteryInfo>) -> PairedDevice {
