@@ -537,14 +537,14 @@ struct BadgeLayout {
 }
 
 impl BadgeLayout {
-    /// The proportions of the approved preview: digits at 72% of the icon
-    /// (50% for "100", which is wider), centred on their height, which for
-    /// Segoe UI's lining figures is about 0.7 em.
+    /// Digits at 64% of the icon (44% for "100", which is wider), which
+    /// keeps them about 1.5 px clear of the rim at 16 px and more above,
+    /// centred on their height: for Segoe UI's lining figures, about 0.7 em.
     const fn for_size(size: i32, three_digits: bool) -> Self {
         let digits_em = if three_digits {
-            (size * 50 + 50) / 100
+            (size * 44 + 50) / 100
         } else {
-            (size * 72 + 50) / 100
+            (size * 64 + 50) / 100
         };
         Self {
             digits_em,
